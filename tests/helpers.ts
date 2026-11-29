@@ -66,3 +66,12 @@ export function specBody(url: string, spec: unknown): unknown {
 
 /** Calls made to the CIPP API that are not part of loading the spec. */
 export const isSpecLoadUrl = (url: string): boolean => url.includes('/api/GetVersion') || url.startsWith('https://raw.githubusercontent.com/');
+
+/**
+ * Make a service's user-lookup retry (WYREAI-530) instant. Tests that expect an
+ * unresolvable user would otherwise wait out the real ~10s backoff.
+ */
+export function withNoLookupDelay<T extends object>(svc: T): T {
+  Object.assign(svc, { userLookupRetryDelaysMs: [0, 0, 0], sleep: () => Promise.resolve() });
+  return svc;
+}

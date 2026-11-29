@@ -574,7 +574,7 @@ function booleanField(value: unknown): boolean | undefined {
 }
 
 /** Drop keys whose value is `undefined`; return `undefined` if nothing is left. */
-function compact<T extends Record<string, unknown>>(obj: T): T | undefined {
+function compact<T extends object>(obj: T): T | undefined {
   const entries = Object.entries(obj).filter(([, v]) => v !== undefined);
   return entries.length > 0 ? (Object.fromEntries(entries) as T) : undefined;
 }
@@ -677,6 +677,556 @@ function normaliseSignIn(raw: Record<string, unknown>): SignInLogRow {
 }
 
 // ---------------------------------------------------------------------------
+// Microsoft Secure Score
+//
+// There is no Invoke-ListSecureScore. KelvinTegelaar/CIPP-API's only Secure
+// Score HTTP entrypoint is Invoke-ExecUpdateSecureScore, which PATCHes a
+// control profile — a write. CIPP's own Secure Score page
+// (frontend/src/hooks/use-securescore.js) reads through ListGraphRequest:
+//   security/secureScores                  $top=7  noPagination=true
+//   security/secureScoreControlProfiles     $top=999  (pagination left on)
+// and refuses AllTenants, because that view is the nightly cache.
+//
+// Invoke-ListGraphRequest treats $top as Graph's page size and follows
+// @odata.nextLink to the end unless NoPagination is set. The query bag is
+// case-insensitive; the UI sends `noPagination`, the script reads
+// `NoPagination`. A caller that sends $top without NoPagination asks for one
+// page size and receives the whole collection. $top=1 is the exception:
+// upstream forces NoPagination, so it really does return one row.
+//
+// Success is `{ Results, Metadata }`. Failure is HTTP 400 with a string body
+// `Graph Error: <reason> - Endpoint: <path>`, which `request` already throws.
+// ---------------------------------------------------------------------------
+
+/**
+ * Readings to return when `top` is omitted. CIPP's Secure Score page charts
+ * the last seven, one per day.
+ */
+const SECURE_SCORE_DEFAULT_TOP = 7;
+
+/**
+ * Microsoft Graph's secureScores collection covers about the last 90 days.
+ * Past that, raising `top` does not produce older readings.
+ */
+const SECURE_SCORE_MAX_TOP = 90;
+
+/**
+ * Page size CIPP's control-profile call uses. Not a result limit: pagination
+ * stays on, so a catalog larger than one page is still returned whole.
+ */
+const SECURE_SCORE_CONTROLS_PAGE_SIZE = 999;
+
+/**
+ * Graph replies that mean the CIPP app cannot read Secure Score in this
+ * tenant. ListGraphRequest surfaces them as HTTP 400 `Graph Error: ...`.
+ */
+const GRAPH_ACCESS_DENIED_RE =
+  /Authorization_RequestDenied|ErrorAccessDenied|Insufficient privileges|Access is denied|does not have the required permissions|Forbidden/i;
+
+/** One daily Secure Score reading, without its control breakdown. */
+export interface SecureScoreHistoryPoint {
+  createdDateTime?: string;
+  currentScore?: number;
+  maxScore?: number;
+  /** `currentScore / maxScore`, 0–100, rounded to two decimals. Absent when max is missing or 0. */
+  percentage?: number;
+}
+
+/** Microsoft's comparative percentage. `averageScore` is already a percentage, not points. */
+export interface SecureScoreComparison {
+  /** `AllTenants`, `TotalSeats` (similar size), or `IndustryTypes`. */
+  basis?: string;
+  percentage?: number;
+}
+
+/** Movement from the reading before the latest one. Points are score points, not percent. */
+export interface SecureScoreDelta {
+  points: number;
+  percentagePoints?: number;
+  /** Whole days between the two readings, when both carry a parseable timestamp. */
+  days?: number;
+}
+
+/** One control's achievement on the latest reading. Names match Graph's `controlScore`. */
+export interface SecureScoreControlScore {
+  controlName?: string;
+  category?: string;
+  /** Points achieved. Not the maximum — that lives on the control profile. */
+  score?: number;
+  scoreInPercentage?: number;
+  description?: string;
+  implementationStatus?: string;
+}
+
+/** Counts behind the achievement list. A control with no percentage is `unscored`, not zero. */
+export interface SecureScoreControlSummary {
+  total: number;
+  /** `scoreInPercentage >= 100`. */
+  completed: number;
+  /** Between 0 and 100, exclusive. */
+  inProgress: number;
+  /** `scoreInPercentage <= 0`. */
+  notStarted: number;
+  /** No `scoreInPercentage` at all — not counted as a failure. */
+  unscored: number;
+  items: SecureScoreControlScore[];
+}
+
+/** The newest reading, plus the comparisons and control achievement Graph attaches to it. */
+export interface SecureScoreLatest extends SecureScoreHistoryPoint {
+  id?: string;
+  activeUserCount?: number;
+  licensedUserCount?: number;
+  enabledServices?: string[];
+  comparativeScores: SecureScoreComparison[];
+  /** `basis === AllTenants`. Absent when Graph did not label a comparison that way. */
+  comparedToAllTenants?: number;
+  /** `basis === TotalSeats`, Microsoft's "similar tenants" figure. */
+  comparedToSimilarTenants?: number;
+  changeSincePrevious?: SecureScoreDelta;
+  controls: SecureScoreControlSummary;
+}
+
+/** What {@link CippService.getSecureScore} returns. */
+export interface SecureScoreReport {
+  tenantFilter: string;
+  /** Live Graph, not CIPP's nightly Secure Score cache. */
+  source: 'live';
+  requested: number;
+  returned: number;
+  latest?: SecureScoreLatest;
+  /** Newest first. Includes the latest reading, so the series is complete on its own. */
+  history: SecureScoreHistoryPoint[];
+  warnings?: string[];
+}
+
+/** A non-default state change recorded against a control profile. */
+export interface SecureScoreStateUpdate {
+  state?: string;
+  assignedTo?: string;
+  comment?: string;
+  updatedBy?: string;
+  updatedDateTime?: string;
+}
+
+/** A compliance certification mapped onto a control, trimmed to names. */
+export interface SecureScoreCompliance {
+  name?: string;
+  controls?: string[];
+}
+
+/** One recommendation from `security/secureScoreControlProfiles`. */
+export interface SecureScoreControlProfile {
+  id?: string;
+  title?: string;
+  category?: string;
+  service?: string;
+  maxScore?: number;
+  rank?: number;
+  deprecated?: boolean;
+  implementationCost?: string;
+  userImpact?: string;
+  remediationImpact?: string;
+  tier?: string;
+  actionType?: string;
+  threats?: string[];
+  actionUrl?: string;
+  remediation?: string;
+  compliance?: SecureScoreCompliance[];
+  lastModifiedDateTime?: string;
+  /** `Default` updates are dropped; they only restate Microsoft's own detection. */
+  stateUpdates?: SecureScoreStateUpdate[];
+}
+
+/** What {@link CippService.listSecureScoreControls} returns. */
+export interface SecureScoreControlListing {
+  tenantFilter: string;
+  source: 'live';
+  returned: number;
+  deprecated: number;
+  warnings?: string[];
+  controls: SecureScoreControlProfile[];
+}
+
+/** Round to `places` decimal places. Secure Score figures are fractional. */
+function roundTo(value: number, places: number): number {
+  const factor = 10 ** places;
+  return Math.round(value * factor) / factor;
+}
+
+/** `current / max` as a 0–100 percentage. A missing or zero max yields nothing, not 0%. */
+function percentageOf(current: number | undefined, max: number | undefined): number | undefined {
+  if (current === undefined || max === undefined || max <= 0) return undefined;
+  return roundTo((current / max) * 100, 2);
+}
+
+/** Parse a timestamp for sorting. Undated rows sort last. */
+function scoreTimestamp(raw: Record<string, unknown>): number {
+  const text = stringField(raw.createdDateTime);
+  if (!text) return 0;
+  const ms = Date.parse(text);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/** Keep non-empty strings from a Graph collection. */
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter(nonEmpty);
+  return items.length > 0 ? items : undefined;
+}
+
+/**
+ * Unwrap a ListGraphRequest body into row objects.
+ *
+ * Success is `{ Results, Metadata }`. A queued call comes back HTTP 200 with
+ * an empty `Results` and `Metadata.Queued`, which would otherwise read as
+ * "this tenant has no score". A string — bare, or inside `Results` — is
+ * upstream failure text and is thrown rather than rendered as data.
+ */
+function graphCollectionRows(raw: unknown, endpoint: string): Record<string, unknown>[] {
+  if (typeof raw === 'string') {
+    throw new McpError(
+      ErrorCode.InternalError,
+      `CIPP ListGraphRequest returned a message instead of ${endpoint} records: ${raw}`
+    );
+  }
+
+  let rows: unknown[];
+  if (Array.isArray(raw)) {
+    rows = raw;
+  } else {
+    const body = asRecord(raw);
+    const metadata = asRecord(body.Metadata ?? body.metadata);
+    if (metadata.Queued === true) {
+      const message =
+        stringField(metadata.QueueMessage) ??
+        stringField(metadata.queueMessage) ??
+        'CIPP queued the Graph request and returned no rows.';
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `CIPP queued the ${endpoint} request instead of returning Secure Score data: ${message}`
+      );
+    }
+    const results = body.Results ?? body.results;
+    if (Array.isArray(results)) {
+      rows = results;
+    } else if (results === undefined || results === null) {
+      rows = [];
+    } else {
+      rows = [results];
+    }
+  }
+
+  const strings = rows.filter((row): row is string => typeof row === 'string');
+  if (strings.length > 0) {
+    const { results, failures } = interpretResults(strings);
+    throw new McpError(
+      ErrorCode.InternalError,
+      `CIPP ListGraphRequest returned a message instead of ${endpoint} records: ${(failures.length > 0 ? failures : results).join('; ')}`
+    );
+  }
+
+  // `[null]` is what an empty PowerShell array can collapse to. Drop it.
+  return rows.filter(
+    (row): row is Record<string, unknown> => typeof row === 'object' && row !== null && !Array.isArray(row)
+  );
+}
+
+/** What {@link CippService.getShadowAi} returns: CIPP's `ListShadowAI` body, plus warnings. */
+export interface ShadowAiReport {
+  tenantFilter: string;
+  summary: Record<string, unknown>;
+  byCategory: unknown[];
+  byRisk: unknown[];
+  topTools: unknown[];
+  /** AI software found on managed devices (Intune detected apps). */
+  detectedApps: Record<string, unknown>[];
+  /** AI applications present in Entra (service principals), with last-7-day sign-in usage. */
+  consentedApps: Record<string, unknown>[];
+  warnings?: string[];
+}
+
+export type CopilotUsageType = 'Adoption' | 'Trend' | 'UserDetail';
+
+/** What {@link CippService.listCopilotUsage} returns. */
+export interface CopilotUsageReport {
+  tenantFilter: string;
+  type: CopilotUsageType;
+  period: string;
+  returned: number;
+  /** Rows CIPP returned before `limit` was applied. */
+  total: number;
+  rows: Record<string, unknown>[];
+  warnings?: string[];
+}
+
+const COPILOT_USAGE_TYPES: readonly CopilotUsageType[] = ['Adoption', 'Trend', 'UserDetail'];
+const COPILOT_DEFAULT_PERIOD = 'D28';
+const COPILOT_DEFAULT_LIMIT = 100;
+const COPILOT_MAX_LIMIT = 1000;
+
+/** Shadow AI and Copilot usage are read for one tenant; CIPP has no all-tenants branch for either. */
+function assertSingleTenant(tenantFilter: string, tool: string): void {
+  if (tenantFilter.trim().toLowerCase() === 'alltenants') {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `${tool} reads one tenant at a time; allTenants is not supported. Name the tenant domain or ID.`
+    );
+  }
+}
+
+/** Keep object rows from a CIPP array body; CIPP can collapse an empty PowerShell array to `[null]`. */
+function objectRows(value: unknown): Record<string, unknown>[] {
+  return (Array.isArray(value) ? value : []).filter(
+    (row): row is Record<string, unknown> => typeof row === 'object' && row !== null && !Array.isArray(row)
+  );
+}
+
+/** Live Secure Score reads are per tenant. AllTenants is the nightly cache, which this does not call. */
+function assertSecureScoreSingleTenant(tenantFilter: string, tool: string): void {
+  if (tenantFilter.trim().toLowerCase() === 'alltenants') {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `${tool} reads one tenant live through ListGraphRequest. allTenants is not supported: ` +
+        "CIPP's Secure Score page does not call Graph for All Tenants — that view is the nightly " +
+        'cache, which these tools do not expose. Name the tenant domain or ID.'
+    );
+  }
+}
+
+function normaliseScorePoint(raw: Record<string, unknown>): SecureScoreHistoryPoint {
+  const currentScore = numberField(raw.currentScore);
+  const maxScore = numberField(raw.maxScore);
+  return (
+    compact({
+      createdDateTime: stringField(raw.createdDateTime),
+      currentScore,
+      maxScore,
+      percentage: percentageOf(currentScore, maxScore),
+    }) ?? {}
+  );
+}
+
+function normaliseComparative(raw: unknown): SecureScoreComparison[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry) => {
+      const row = asRecord(entry);
+      return compact<SecureScoreComparison>({
+        basis: stringField(row.basis),
+        percentage: numberField(row.averageScore),
+      });
+    })
+    .filter((entry): entry is SecureScoreComparison => entry !== undefined);
+}
+
+function comparisonPercentage(rows: SecureScoreComparison[], basis: string): number | undefined {
+  return rows.find((row) => row.basis?.toLowerCase() === basis.toLowerCase())?.percentage;
+}
+
+function scoreDelta(
+  current: SecureScoreHistoryPoint,
+  previous: SecureScoreHistoryPoint | undefined
+): SecureScoreDelta | undefined {
+  if (!previous || current.currentScore === undefined || previous.currentScore === undefined) {
+    return undefined;
+  }
+  let days: number | undefined;
+  if (current.createdDateTime && previous.createdDateTime) {
+    const ms = Date.parse(current.createdDateTime) - Date.parse(previous.createdDateTime);
+    if (!Number.isNaN(ms) && ms > 0) days = Math.round(ms / 86_400_000);
+  }
+  return compact({
+    points: roundTo(current.currentScore - previous.currentScore, 2),
+    percentagePoints:
+      current.percentage !== undefined && previous.percentage !== undefined
+        ? roundTo(current.percentage - previous.percentage, 2)
+        : undefined,
+    days,
+  });
+}
+
+function compareControlScores(a: SecureScoreControlScore, b: SecureScoreControlScore): number {
+  const ap = a.scoreInPercentage;
+  const bp = b.scoreInPercentage;
+  if (ap !== undefined && bp !== undefined && ap !== bp) return ap - bp;
+  if (ap !== undefined && bp === undefined) return -1;
+  if (ap === undefined && bp !== undefined) return 1;
+  return (a.controlName ?? '').localeCompare(b.controlName ?? '');
+}
+
+/** Achievement on the latest reading. Lowest completion first, so the open items lead. */
+function summariseControlScores(raw: unknown): SecureScoreControlSummary {
+  const items = (Array.isArray(raw) ? raw : [])
+    .map((entry) => {
+      const row = asRecord(entry);
+      return compact<SecureScoreControlScore>({
+        controlName: stringField(row.controlName),
+        category: stringField(row.controlCategory),
+        score: numberField(row.score),
+        scoreInPercentage: numberField(row.scoreInPercentage),
+        description: stringField(row.description),
+        implementationStatus: stringField(row.implementationStatus),
+      });
+    })
+    .filter((entry): entry is SecureScoreControlScore => entry !== undefined)
+    .sort(compareControlScores);
+
+  let completed = 0;
+  let inProgress = 0;
+  let notStarted = 0;
+  let unscored = 0;
+  for (const item of items) {
+    const pct = item.scoreInPercentage;
+    if (pct === undefined) unscored += 1;
+    else if (pct >= 100) completed += 1;
+    else if (pct <= 0) notStarted += 1;
+    else inProgress += 1;
+  }
+  return { total: items.length, completed, inProgress, notStarted, unscored, items };
+}
+
+function normaliseCompliance(raw: unknown): SecureScoreCompliance[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw
+    .map((entry) => {
+      const row = asRecord(entry);
+      const controlsRaw = row.certificationControls ?? row.controls;
+      const controls = Array.isArray(controlsRaw)
+        ? controlsRaw
+            .map((control) => (typeof control === 'string' ? control : stringField(asRecord(control).name)))
+            .filter(nonEmpty)
+        : undefined;
+      return compact<SecureScoreCompliance>({
+        name: stringField(row.certificationName) ?? stringField(row.complianceName),
+        controls: controls && controls.length > 0 ? controls : undefined,
+      });
+    })
+    .filter((entry): entry is SecureScoreCompliance => entry !== undefined);
+  return items.length > 0 ? items : undefined;
+}
+
+function normaliseStateUpdates(raw: unknown): SecureScoreStateUpdate[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw
+    .map(asRecord)
+    // CIPP drops Default: it restates Microsoft's own detection and carries no decision.
+    .filter((row) => stringField(row.state)?.toLowerCase() !== 'default')
+    .map((row) =>
+      compact<SecureScoreStateUpdate>({
+        state: stringField(row.state),
+        comment: stringField(row.comment),
+        assignedTo: stringField(row.assignedTo),
+        updatedBy: stringField(row.updatedBy),
+        updatedDateTime: stringField(row.updatedDateTime),
+      })
+    )
+    .filter((entry): entry is SecureScoreStateUpdate => entry !== undefined)
+    .sort((a, b) => {
+      const at = a.updatedDateTime ? Date.parse(a.updatedDateTime) : 0;
+      const bt = b.updatedDateTime ? Date.parse(b.updatedDateTime) : 0;
+      return (Number.isNaN(bt) ? 0 : bt) - (Number.isNaN(at) ? 0 : at);
+    });
+  return items.length > 0 ? items : undefined;
+}
+
+function normaliseControlProfile(raw: Record<string, unknown>): SecureScoreControlProfile | undefined {
+  return compact({
+    id: stringField(raw.id),
+    title: stringField(raw.title),
+    category: stringField(raw.controlCategory),
+    service: stringField(raw.service),
+    maxScore: numberField(raw.maxScore),
+    rank: numberField(raw.rank),
+    deprecated: booleanField(raw.deprecated),
+    implementationCost: stringField(raw.implementationCost),
+    userImpact: stringField(raw.userImpact),
+    remediationImpact: stringField(raw.remediationImpact),
+    tier: stringField(raw.tier),
+    actionType: stringField(raw.actionType),
+    threats: stringList(raw.threats),
+    actionUrl: stringField(raw.actionUrl),
+    remediation: stringField(raw.remediation),
+    compliance: normaliseCompliance(raw.complianceInformation),
+    lastModifiedDateTime: stringField(raw.lastModifiedDateTime),
+    stateUpdates: normaliseStateUpdates(raw.controlStateUpdates),
+  });
+}
+
+/** Higher rank first; unranked profiles sort after ranked ones, then by title. */
+function compareControlProfiles(a: SecureScoreControlProfile, b: SecureScoreControlProfile): number {
+  if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) return b.rank - a.rank;
+  if (a.rank !== undefined && b.rank === undefined) return -1;
+  if (a.rank === undefined && b.rank !== undefined) return 1;
+  return (a.title ?? a.id ?? '').localeCompare(b.title ?? b.id ?? '');
+}
+
+// ---------------------------------------------------------------------------
+// HTTP errors
+// ---------------------------------------------------------------------------
+
+/**
+ * Non-2xx response from CIPP. The message is identical to a plain McpError
+ * (including the response body); `status` and `responseBody` exist so callers
+ * can classify failures without pattern-matching message text, which the SDK
+ * prefixes with "MCP error <code>: " and which embeds the body. Never copy
+ * `responseBody` into a new message: it may carry sensitive data.
+ */
+export class CippHttpError extends McpError {
+  constructor(
+    code: ErrorCode,
+    message: string,
+    readonly status: number,
+    readonly responseBody: string
+  ) {
+    super(code, message);
+    this.name = 'CippHttpError';
+  }
+}
+
+const GRAPH_NOT_FOUND_CODE = 'Request_ResourceNotFound';
+const GRAPH_NOT_FOUND_TEXT = /Resource '[^']*' does not exist or one of its queried reference-property objects are not present/i;
+
+/** True when a parsed JSON value carries Graph's not-found code in a common spot. */
+function jsonHasNotFoundCode(value: unknown, depth = 0): boolean {
+  if (depth > 4 || value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.includes(GRAPH_NOT_FOUND_CODE);
+  if (Array.isArray(value)) return value.some((v) => jsonHasNotFoundCode(v, depth + 1));
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (obj.code === GRAPH_NOT_FOUND_CODE) return true;
+    return ['error', 'Error', 'Results', 'results'].some((k) => jsonHasNotFoundCode(obj[k], depth + 1));
+  }
+  return false;
+}
+
+/** Whether a response body indicates Graph's "resource does not exist". */
+function bodyIndicatesGraphNotFound(body: string): boolean {
+  try {
+    if (jsonHasNotFoundCode(JSON.parse(body))) return true;
+  } catch {
+    // not JSON; fall through to the substring check
+  }
+  // Text fallback: Graph's code, or Graph's own resource-not-found sentence
+  // ("Resource '<id>' does not exist or one of its queried reference-property
+  // objects are not present."). A bare "does not exist" (e.g. a missing
+  // license) is not enough.
+  return body.toLowerCase().includes(GRAPH_NOT_FOUND_CODE.toLowerCase()) || GRAPH_NOT_FOUND_TEXT.test(body);
+}
+
+/**
+ * A user lookup that may succeed shortly: HTTP 404, or a 5xx whose body is
+ * Graph's not-found (Invoke-ListUsers rethrows Graph's error as a 500). Keyed
+ * off the structured status and body, never the message text. Other 4xx and
+ * non-HTTP errors are never retried.
+ */
+function isUserNotFoundYet(err: unknown): err is CippHttpError {
+  if (!(err instanceof CippHttpError)) return false;
+  if (err.status === 404) return true;
+  return err.status >= 500 && err.status <= 599 && bodyIndicatesGraphNotFound(err.responseBody);
+}
+
+// ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
 
@@ -698,6 +1248,18 @@ export class CippService {
   private readonly apiKey: string | undefined;
   private readonly tokenProvider: TokenProvider | undefined;
   private readonly logger: Logger;
+
+  /**
+   * Waits between {@link resolveUserIdentity} attempts (one entry per retry, so
+   * `length + 1` attempts in total). Graph can lag behind a just-created
+   * account by several seconds. Overridable for tests.
+   */
+  protected userLookupRetryDelaysMs: readonly number[] = [1000, 3000, 6000];
+
+  /** Overridable so tests can run the retry loop without real waiting. */
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
 
   constructor(config: CippServiceConfig, logger: Logger) {
     const { baseUrl, apiKey, tenantId, clientId, clientSecret, tokenScope, tokenUrl, tokenScopeFallback } =
@@ -865,9 +1427,11 @@ export class CippService {
         retriedAlternate && response.status === 401
           ? ` Retried once with scope ${fallbackScope}; that token was also rejected.`
           : '';
-      throw new McpError(
+      throw new CippHttpError(
         ErrorCode.InternalError,
-        `CIPP API returned HTTP ${response.status} for ${method} ${url.toString()}: ${responseBody}${fallbackNote}`
+        `CIPP API returned HTTP ${response.status} for ${method} ${url.toString()}: ${responseBody}${fallbackNote}`,
+        response.status,
+        responseBody
       );
     }
 
@@ -1113,34 +1677,64 @@ export class CippService {
     const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const byId = GUID_RE.test(upnOrId);
 
-    const rows = await this.request<Array<Record<string, unknown>>>('GET', 'ListUsers', {
-      tenantFilter,
-      ...(byId
-        ? { UserID: upnOrId }
-        : { graphFilter: `userPrincipalName eq '${upnOrId.replace(/'/g, "''")}'` }),
-    });
+    const delays = this.userLookupRetryDelaysMs;
+    const attempts = delays.length + 1;
 
-    const list = Array.isArray(rows) ? rows : [];
-    const match = byId
-      ? list[0]
-      : list.find(
-          (u) =>
-            typeof u.userPrincipalName === 'string' &&
-            u.userPrincipalName.toLowerCase() === upnOrId.toLowerCase()
+    for (let attempt = 1; ; attempt++) {
+      let list: Array<Record<string, unknown>> = [];
+      let notFound = false;
+      let lastStatus: number | undefined;
+      try {
+        const rows = await this.request<Array<Record<string, unknown>>>('GET', 'ListUsers', {
+          tenantFilter,
+          ...(byId
+            ? { UserID: upnOrId }
+            : { graphFilter: `userPrincipalName eq '${upnOrId.replace(/'/g, "''")}'` }),
+        });
+        list = Array.isArray(rows) ? rows : [];
+      } catch (err) {
+        // "Not there yet" is an HTTP 404, or a 5xx whose body is Graph's
+        // not-found (see isUserNotFoundYet). Everything else bubbles on the
+        // first attempt.
+        if (isUserNotFoundYet(err)) {
+          notFound = true;
+          lastStatus = err.status;
+        } else {
+          throw err;
+        }
+      }
+
+      const match = byId
+        ? list[0]
+        : list.find(
+            (u) =>
+              typeof u.userPrincipalName === 'string' &&
+              u.userPrincipalName.toLowerCase() === upnOrId.toLowerCase()
+          );
+
+      const upn = typeof match?.userPrincipalName === 'string' ? match.userPrincipalName : undefined;
+      const id = typeof match?.id === 'string' ? match.id : undefined;
+
+      if (!notFound && upn && id && upn.includes('@')) {
+        const at = upn.lastIndexOf('@');
+        return { id, userPrincipalName: upn, username: upn.slice(0, at), domain: upn.slice(at + 1) };
+      }
+
+      if (attempt >= attempts) {
+        const waitedSeconds = Math.round(delays.reduce((a, b) => a + b, 0) / 1000);
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Could not resolve user "${upnOrId}" to a current UPN in tenant ${tenantFilter}. ${reason} ` +
+            `Tried ${attempts} times over ~${waitedSeconds}s. A just-created account can take longer to ` +
+            `appear in Microsoft Graph; if this user was created moments ago, retry shortly.` +
+            (lastStatus !== undefined ? ` Last upstream status: HTTP ${lastStatus}.` : '')
         );
+      }
 
-    const upn = typeof match?.userPrincipalName === 'string' ? match.userPrincipalName : undefined;
-    const id = typeof match?.id === 'string' ? match.id : undefined;
-
-    if (!upn || !id || !upn.includes('@')) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Could not resolve user "${upnOrId}" to a current UPN in tenant ${tenantFilter}. ${reason}`
-      );
+      const delay = delays[attempt - 1];
+      this.logger.debug('User not yet visible in ListUsers; retrying', { tenantFilter, attempt, delayMs: delay });
+      await this.sleep(delay);
     }
-
-    const at = upn.lastIndexOf('@');
-    return { id, userPrincipalName: upn, username: upn.slice(0, at), domain: upn.slice(at + 1) };
   }
 
   /**
@@ -1226,17 +1820,24 @@ export class CippService {
    *
    * @param tenantFilter - Tenant domain or identifier.
    * @param userId       - Azure AD object ID of the user.
-   * @param newPassword  - Optional explicit password; omit to let CIPP generate one.
+   * @param mustChange   - When true, CIPP sets forceChangePasswordNextSignIn
+   *                       (request body `MustChange`). Defaults to false to
+   *                       match ExecResetPass when the flag is omitted.
+   *
+   * CIPP's `Set-CIPPResetPassword` always generates the password itself
+   * (`New-passwordString`) and ignores any supplied one, so none is sent. The
+   * response carries the generated password, or a PWPush link when PWPush is
+   * enabled in CIPP; treat it as a secret.
    */
   async resetPassword<T = unknown>(
     tenantFilter: string,
     userId: string,
-    newPassword?: string
+    mustChange = false
   ): Promise<T> {
     return this.request<T>('POST', 'ExecResetPass', undefined, {
       tenantFilter,
       ID: userId,
-      ...(newPassword && { newPassword }),
+      MustChange: mustChange,
     });
   }
 
@@ -2008,6 +2609,305 @@ export class CippService {
    */
   async listNamedLocations<T = unknown>(tenantFilter: string): Promise<T> {
     return this.request<T>('GET', 'ListNamedLocations', { tenantFilter });
+  }
+
+  /**
+   * GET ListGraphRequest for one Graph collection.
+   *
+   * A permission failure is rewritten so it names `SecurityEvents.Read.All`
+   * instead of relaying Graph's denial as a generic CIPP HTTP 400. Any other
+   * failure is left as `request` threw it.
+   */
+  private async listGraphRequest(
+    tenantFilter: string,
+    endpoint: string,
+    query: Record<string, unknown>
+  ): Promise<unknown> {
+    try {
+      return await this.request<unknown>('GET', 'ListGraphRequest', {
+        tenantFilter,
+        Endpoint: endpoint,
+        ...query,
+      });
+    } catch (err) {
+      if (err instanceof McpError && GRAPH_ACCESS_DENIED_RE.test(err.message)) {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `Microsoft Graph refused ${endpoint} for ${tenantFilter}. Secure Score needs the ` +
+            'SecurityEvents.Read.All application permission (SecurityEvents.ReadWrite.All also works) ' +
+            `consented in that tenant, plus GDAP that can read security data. Upstream said: ${err.message}`
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Latest Microsoft Secure Score for a tenant, plus recent history.
+   *
+   * Calls `ListGraphRequest` with `Endpoint=security/secureScores`. There is
+   * no dedicated CIPP read endpoint. `NoPagination` is always sent: upstream
+   * treats `$top` as a page size and would otherwise walk every next link,
+   * so a request for 7 readings would return the whole 90-day series.
+   *
+   * @param tenantFilter - Tenant domain or GUID. `allTenants` is rejected.
+   * @param params.top   - Readings to return, 1–90. Defaults to 7.
+   */
+  async getSecureScore(
+    tenantFilter: string,
+    params: { top?: number } = {}
+  ): Promise<SecureScoreReport> {
+    assertSecureScoreSingleTenant(tenantFilter, 'cipp_get_secure_score');
+
+    const top = params.top ?? SECURE_SCORE_DEFAULT_TOP;
+    if (!Number.isInteger(top) || top < 1 || top > SECURE_SCORE_MAX_TOP) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `top must be an integer between 1 and ${SECURE_SCORE_MAX_TOP} ` +
+          `(Microsoft Graph keeps about 90 days of secureScores); got ${String(params.top)}.`
+      );
+    }
+
+    const raw = await this.listGraphRequest(tenantFilter, 'security/secureScores', {
+      $top: top,
+      NoPagination: true,
+    });
+    const scores = graphCollectionRows(raw, 'security/secureScores').sort(
+      (a, b) => scoreTimestamp(b) - scoreTimestamp(a)
+    );
+
+    const history = scores.map(normaliseScorePoint);
+    const warnings: string[] = [];
+
+    if (history.length === 0) {
+      warnings.push(
+        `No Secure Score readings were returned for ${tenantFilter}. Microsoft Graph's ` +
+          'security/secureScores collection is empty for this tenant — a newly onboarded tenant ' +
+          'can take a day to score, and the CIPP app needs SecurityEvents.Read.All consented there. ' +
+          'This is not a score of zero.'
+      );
+      return { tenantFilter, source: 'live', requested: top, returned: 0, history, warnings };
+    }
+
+    const latestPoint = history[0];
+    const comparativeScores = normaliseComparative(scores[0].averageComparativeScores);
+    const latest: SecureScoreLatest = {
+      ...latestPoint,
+      ...(compact({
+        id: stringField(scores[0].id),
+        activeUserCount: numberField(scores[0].activeUserCount),
+        licensedUserCount: numberField(scores[0].licensedUserCount),
+        enabledServices: stringList(scores[0].enabledServices),
+        comparedToAllTenants: comparisonPercentage(comparativeScores, 'AllTenants'),
+        comparedToSimilarTenants: comparisonPercentage(comparativeScores, 'TotalSeats'),
+        changeSincePrevious: scoreDelta(latestPoint, history[1]),
+      }) ?? {}),
+      comparativeScores,
+      controls: summariseControlScores(scores[0].controlScores),
+    };
+
+    if (latest.percentage === undefined) {
+      warnings.push(
+        'The latest reading has no usable maximum score, so no percentage is reported. ' +
+          'A percentage of 0 here would be invented.'
+      );
+    }
+    if (history.length >= top) {
+      warnings.push(
+        `Returned the ${top} most recent readings, which is the limit requested; older readings ` +
+          `may exist. Raise top (maximum ${SECURE_SCORE_MAX_TOP}) to see further back.`
+      );
+    }
+
+    return {
+      tenantFilter,
+      source: 'live',
+      requested: top,
+      returned: history.length,
+      latest,
+      history,
+      ...(warnings.length > 0 && { warnings }),
+    };
+  }
+
+  /**
+   * List Secure Score control profiles (the recommendation catalog) for a tenant.
+   *
+   * Calls `ListGraphRequest` with `Endpoint=security/secureScoreControlProfiles`.
+   * `$top` is a page size here and `NoPagination` is deliberately not sent, so
+   * upstream follows `@odata.nextLink` until the catalog is exhausted. This is
+   * the catalog — titles, cost, remediation — not the achievement. Achievement
+   * is on {@link CippService.getSecureScore}.
+   *
+   * @param tenantFilter - Tenant domain or GUID. `allTenants` is rejected.
+   */
+  async listSecureScoreControls(tenantFilter: string): Promise<SecureScoreControlListing> {
+    assertSecureScoreSingleTenant(tenantFilter, 'cipp_list_secure_score_controls');
+
+    const raw = await this.listGraphRequest(tenantFilter, 'security/secureScoreControlProfiles', {
+      $top: SECURE_SCORE_CONTROLS_PAGE_SIZE,
+    });
+    const controls = graphCollectionRows(raw, 'security/secureScoreControlProfiles')
+      .map(normaliseControlProfile)
+      .filter((entry): entry is SecureScoreControlProfile => entry !== undefined)
+      .sort(compareControlProfiles);
+
+    const warnings: string[] = [];
+    if (controls.length === 0) {
+      warnings.push(
+        `No Secure Score control profiles were returned for ${tenantFilter}. This is an empty ` +
+          'catalog, not a fully remediated tenant. Graph security/secureScoreControlProfiles should ' +
+          'list every control Microsoft scores; an empty page usually means SecurityEvents.Read.All ' +
+          'is not consented, or the tenant has no Secure Score data yet.'
+      );
+    }
+
+    return {
+      tenantFilter,
+      source: 'live',
+      returned: controls.length,
+      deprecated: controls.filter((control) => control.deprecated === true).length,
+      ...(warnings.length > 0 && { warnings }),
+      controls,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Shadow AI and Copilot usage
+  // -------------------------------------------------------------------------
+
+  /**
+   * Shadow AI overview for a tenant. Calls `ListShadowAI`
+   * (`Get-CIPPShadowAIReport`), which matches CIPP's CACHED Intune detected
+   * apps, service principals and OAuth grants against its curated AI catalog.
+   * Nothing is enumerated live except a bounded 7-day sign-in lookup.
+   *
+   * @param tenantFilter   - Tenant domain or GUID. `allTenants` is rejected.
+   * @param params.detail  - Keep per-device and per-user rows (`managedDevices`,
+   *                         `applicationUsers`). Off by default: they grow with
+   *                         the tenant and the counts are already in each row.
+   */
+  async getShadowAi(
+    tenantFilter: string,
+    params: { detail?: boolean } = {}
+  ): Promise<ShadowAiReport> {
+    assertSingleTenant(tenantFilter, 'cipp_get_shadow_ai');
+
+    const body = asRecord(await this.request<unknown>('GET', 'ListShadowAI', { tenantFilter }));
+    const summary = asRecord(body.summary);
+    const without = (field: string) => (row: Record<string, unknown>) => {
+      if (params.detail) return row;
+      const { [field]: _omitted, ...rest } = row;
+      return rest;
+    };
+
+    const warnings: string[] = [];
+    if (summary.intuneSynced === false) {
+      warnings.push(
+        "CIPP's cached Intune detected-apps dataset has no rows for this tenant (it may never have been synced, " +
+          'or the sync may have returned nothing), so detectedApps being empty is not evidence that no AI software is installed.'
+      );
+    }
+    if (summary.entraSynced === false) {
+      warnings.push(
+        "CIPP's cached service-principal dataset has no rows for this tenant (it may never have been synced, " +
+          'or the sync may have returned nothing), so consentedApps being empty is not evidence that no AI apps are consented.'
+      );
+    }
+    const consentedApps = objectRows(body.consentedApps).map(without('applicationUsers'));
+    if (consentedApps.length > 0) {
+      warnings.push(
+        'activeUsersLast7Days and signInsLast7Days default to 0 and are only filled when the best-effort sign-in ' +
+          'lookup succeeds (it is skipped without Entra P1 and covers only the first 15 matched apps), so 0 does not establish zero activity.'
+      );
+    }
+
+    return {
+      tenantFilter,
+      summary,
+      byCategory: Array.isArray(body.byCategory) ? body.byCategory : [],
+      byRisk: Array.isArray(body.byRisk) ? body.byRisk : [],
+      topTools: Array.isArray(body.topTools) ? body.topTools : [],
+      detectedApps: objectRows(body.detectedApps).map(without('managedDevices')),
+      consentedApps,
+      ...(warnings.length > 0 && { warnings }),
+    };
+  }
+
+  /**
+   * Microsoft 365 Copilot usage reports for a tenant. Calls `ListCopilotUsage`,
+   * which flattens Graph's `copilot/reports/getMicrosoft365Copilot*` reports:
+   * `Adoption` (enabled vs active users per product), `Trend` (per-date counts)
+   * or `UserDetail` (last activity per user per app).
+   *
+   * @param tenantFilter   - Tenant domain or GUID. `allTenants` is rejected.
+   * @param params.type    - Report to read. Defaults to `Adoption`.
+   * @param params.period  - Graph period such as `D28` (default) or `D90`.
+   * @param params.limit   - Maximum rows returned, 1-1000. Defaults to 100.
+   */
+  async listCopilotUsage(
+    tenantFilter: string,
+    params: { type?: CopilotUsageType; period?: string; limit?: number } = {}
+  ): Promise<CopilotUsageReport> {
+    assertSingleTenant(tenantFilter, 'cipp_list_copilot_usage');
+
+    const type = params.type ?? 'Adoption';
+    if (!COPILOT_USAGE_TYPES.includes(type)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `type must be one of ${COPILOT_USAGE_TYPES.join(', ')}; got ${String(type)}.`
+      );
+    }
+    const period = params.period ?? COPILOT_DEFAULT_PERIOD;
+    if (!/^D\d{1,3}$/.test(period)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `period must look like D7, D28, D30 or D90; got ${String(params.period)}.`
+      );
+    }
+    const limit = params.limit ?? COPILOT_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > COPILOT_MAX_LIMIT) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `limit must be an integer between 1 and ${COPILOT_MAX_LIMIT}; got ${String(params.limit)}.`
+      );
+    }
+
+    // ListCopilotUsage replies with a bare array; accept { Results } as other list endpoints do.
+    const raw = await this.request<unknown>('GET', 'ListCopilotUsage', {
+      tenantFilter,
+      Type: type,
+      period,
+    });
+    const all = objectRows(Array.isArray(raw) ? raw : asRecord(raw).Results);
+
+    // CIPP always answers Adoption with one row per product; with no Graph summary every count is null.
+    const noData =
+      all.length === 0 ||
+      (type === 'Adoption' && all.every((row) => row.enabledUsers == null && row.activeUsers == null));
+
+    const warnings: string[] = [];
+    if (noData) {
+      warnings.push(
+        `No Copilot ${type} data was returned for ${tenantFilter} (${period}). This is not zero usage: ` +
+          'the tenant may have no Microsoft 365 Copilot licences or report data, or CIPP may lack ' +
+          'Reports.Read.All via GDAP.'
+      );
+    } else if (all.length > limit) {
+      warnings.push(
+        `Returned ${limit} of ${all.length} rows. Raise limit (maximum ${COPILOT_MAX_LIMIT}) to see more.`
+      );
+    }
+
+    return {
+      tenantFilter,
+      type,
+      period,
+      returned: Math.min(all.length, limit),
+      total: all.length,
+      rows: all.slice(0, limit),
+      ...(warnings.length > 0 && { warnings }),
+    };
   }
 
   // -------------------------------------------------------------------------
