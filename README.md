@@ -8,11 +8,12 @@ MCP (Model Context Protocol) server for [CIPP](https://github.com/CyberDrain/CIP
 
 ## Features
 
-- **47 named tools** plus a tiered catalogue of CIPP's whole API (`cipp_search_tools`, `cipp_get_tool_info`, `cipp_exec_read` / `cipp_exec_write`); only tools your tier can call are listed
+- **51 named tools** plus a tiered catalogue of CIPP's whole API (`cipp_search_tools`, `cipp_get_tool_info`, `cipp_exec_read` / `cipp_exec_write`); only tools your tier can call are listed
 - Tenant, user, group, and mailbox visibility
 - Mailbox and online-archive size reporting, per tenant or per user
 - Per-user Entra ID sign-in logs (status, location, Conditional Access, MFA)
-- Security: Conditional Access policies, named locations
+- Security: Conditional Access policies, named locations, Microsoft Secure Score
+- AI: Shadow AI overview and Microsoft 365 Copilot usage
 - Standards & compliance: BPA, domain health, drift detection
 - License reporting (per-tenant and CSP-wide)
 - Alerts, audit logs, and scheduled tasks
@@ -58,6 +59,9 @@ Set these environment variables (or copy `.env.example` to `.env`):
 | `CIPP_TOKEN_SCOPE_FALLBACK` | No | When no explicit scope is set, retry a CIPP HTTP 401 once with the legacy `<clientId>/.default` scope and reuse whichever audience this client accepts. Default: `true`. `TOKEN_SCOPE_FALLBACK` is an alias. Gateway requests can send `x-token-scope-fallback`. |
 | `CIPP_TOKEN_URL` | No | Override OAuth token endpoint (sovereign clouds only). |
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http` |
+| `AUTH_MODE` | No | `env` (stdio and single-tenant HTTP) or `gateway`. Gateway mode requires CIPP credential headers on each `/mcp` request and does not fall back to `CIPP_*`. The container image and the Compose gateway service set `gateway`. |
+| `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret shared with the gateway. HTTP logs an error and exits non-zero when this is empty, whitespace, or a known placeholder (`changeme`, `change-me`, `your-s2s-secret`, `your-secret`, `placeholder`, `secret`, `example`, `replace-me`, `replace-with-a-real-secret`, `s2s-secret`, or an unresolved `${...}` value). Compose will not start without it. Never commit a real value. |
+| `MCP_HTTP_HOST` | No | Bind address when `MCP_TRANSPORT=http` and `CONDUIT_S2S_SECRET` is set. Defaults to `0.0.0.0` when unset. The container image sets `0.0.0.0`. |
 | `MCP_HTTP_PORT` | No | Port for HTTP mode (default: 8080) |
 | `LOG_LEVEL` | No | `error`, `warn`, `info` (default), or `debug` |
 
@@ -68,6 +72,52 @@ Set these environment variables (or copy `.env.example` to `.env`):
 > auth intercepts bearer tokens and redirects them to its interactive login page,
 > so every API call fails. Find the Function App (named like `cippXXXXX`) in your
 > CIPP resource group in the Azure Portal.
+
+`/health` stays unauthenticated and does not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
+
+### HTTP authentication
+
+With `MCP_TRANSPORT=http` and `CONDUIT_S2S_SECRET` set, every `/mcp` request must include `X-Gateway-S2S`. The header value is `t=<unix seconds>,v1=<hex>`, where `v1` is the hex-encoded HMAC-SHA256 of the ASCII string `t=<unix seconds>` keyed with `CONDUIT_S2S_SECRET`. The timestamp must be within 300 seconds of the server clock. A missing or invalid header is HTTP 401, before CIPP credentials are read. The secret is never written to logs.
+
+```
+X-Gateway-S2S: t=1710000000,v1=<64 lowercase hex chars>
+```
+
+In `AUTH_MODE=gateway`, `/mcp` also requires `x-base-url` plus either `x-api-key` or all of `x-tenant-id`, `x-client-id`, and `x-client-secret` (`x-token-scope`, `x-token-url`, and `x-token-scope-fallback` are optional). Those headers are the only CIPP credential source for that request. A request missing them is HTTP 401 and does not use `CIPP_*` from the process environment.
+
+`AUTH_MODE=env` still requires a valid `X-Gateway-S2S` header, then uses `CIPP_*` from the environment.
+
+### Docker
+
+The image listens on `0.0.0.0` inside the container (`MCP_HTTP_HOST`) and defaults to `AUTH_MODE=gateway`. Publish the port on loopback and pass the same S2S secret the gateway uses. In gateway mode, CIPP credentials arrive on each request as headers; they are not read from the environment.
+
+```bash
+docker build -t cipp-mcp .
+docker run --rm \
+  -e CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
+  -p 127.0.0.1:8080:8080 \
+  cipp-mcp
+```
+
+Compose refuses to start when `CONDUIT_S2S_SECRET` is unset. The `cipp-mcp` service is gateway mode: it sets `AUTH_MODE=gateway`, publishes `127.0.0.1:8080:8080`, and does not set `CIPP_API_KEY`, `CIPP_CLIENT_ID`, `CIPP_CLIENT_SECRET`, `CIPP_TENANT_ID`, `CIPP_BASE_URL`, or `env_file`.
+
+```bash
+CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" docker compose up
+```
+
+Single-tenant HTTP (`AUTH_MODE=env`) still requires the S2S secret, then uses `CIPP_*`:
+
+```bash
+docker run --rm \
+  -e CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
+  -e AUTH_MODE=env \
+  -e CIPP_BASE_URL=https://cippXXXXX.azurewebsites.net \
+  -e CIPP_TENANT_ID=your-entra-tenant-id \
+  -e CIPP_CLIENT_ID=your-client-id \
+  -e CIPP_CLIENT_SECRET=your-client-secret \
+  -p 127.0.0.1:8080:8080 \
+  cipp-mcp
+```
 
 ## Usage with Claude Desktop
 
@@ -102,14 +152,29 @@ Add to your `claude_desktop_config.json`:
 | Users | list_users, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
 | Groups | list_groups |
 | Mailboxes | list_mailboxes, list_mailbox_permissions, list_mailbox_usage, get_mailbox_usage, list_trusted_blocked_senders |
-| Security | list_conditional_access_policies, list_named_locations |
+| Security | list_conditional_access_policies, list_named_locations, get_secure_score, list_secure_score_controls |
 | Applications | list_enterprise_apps |
+| AI (disabled until reviewed) | get_shadow_ai, list_copilot_usage |
 | Standards | list_standards, list_standard_templates, get_tenant_drift, get_tenant_alignment, list_bpa, list_domain_health |
 | Licenses | list_licenses, list_csp_licenses |
 | Alerts | list_audit_logs, list_alert_queue |
 | GDAP | list_gdap_roles, list_gdap_invites |
 | Scheduler | list_scheduled_items |
 | Core | ping, get_version, list_logs |
+
+### Editing a user right after creating it
+
+`edit_user` first resolves the account's current UPN, because CIPP's
+`Invoke-EditUser` rebuilds the UPN from `username` + `Domain` on every call and
+editing without it would rename the account. Graph can lag a few seconds behind
+a just-created account, so when that lookup finds nothing, answers HTTP 404, or
+fails with a 5xx whose body is Graph's not-found (the `Request_ResourceNotFound`
+code, or Graph's "Resource '<id>' does not exist or one of its queried
+reference-property objects are not present" message), it is retried up to 4 attempts in total, waiting 1s, 3s and
+6s (~10s). The decision uses the HTTP status, not message text; any other 4xx
+(400, 401, 403) and other 5xx are not retried. If the user still isn't visible
+the error says "Tried N times" and, when the last attempt got an HTTP error,
+its status; wait a moment and retry.
 
 ### Mailbox and archive sizes
 
@@ -161,6 +226,61 @@ flagged — plus a summary of failures, distinct IPs and countries.
 - **Needs Entra ID P1/P2 in the tenant.** Graph refuses sign-in log API access
   otherwise; the tool names the licence gap instead of relaying a generic
   "Failed to retrieve Sign In report".
+
+### Microsoft Secure Score
+
+`get_secure_score` returns one tenant's latest Secure Score and its recent
+daily history. `list_secure_score_controls` returns the recommendation
+catalog: titles, rank, max points, cost, remediation, threats, and any
+decision to mark a control resolved by a third party or ignored.
+
+CIPP has no dedicated Secure Score read endpoint. The only Secure Score HTTP
+function is `ExecUpdateSecureScore`, which updates a control and is not
+exposed here. Both tools call `ListGraphRequest`, which is what CIPP's own
+Secure Score page does, with `Endpoint` set to `security/secureScores` or
+`security/secureScoreControlProfiles`.
+
+- **One tenant.** `allTenants` is rejected. CIPP's estate view is the nightly
+  score cache, not a live Graph call, and these tools do not read that cache.
+- **`top` limits history only when pagination is turned off.** `ListGraphRequest`
+  treats `$top` as Graph's page size and follows every next link unless
+  `NoPagination` is set. `get_secure_score` always sends both, so `top`
+  (default 7, maximum 90) is the number of daily readings returned. The
+  control catalog leaves pagination on, with a page size of 999, so the full
+  list comes back.
+- **An empty result is not a score of zero.** A tenant that has not been
+  scored yet, or whose CIPP app is missing `SecurityEvents.Read.All`, comes
+  back as no reading with a warning. A permission denial names that Graph
+  permission instead of a generic CIPP HTTP 400.
+- **Comparisons are matched by `basis`.** "All tenants" is `AllTenants` and
+  "similar tenants" is `TotalSeats`. Those figures are already percentages.
+  The percentage of the tenant's own score is `currentScore / maxScore`, and
+  it is omitted when the maximum is missing rather than reported as 0%.
+
+### Shadow AI and Copilot usage
+
+> **IT Simply fork:** these two tools are present but **disabled** (not listed, refused if called) until they are reviewed for the read tier; `list_copilot_usage` can return per-user activity. See `NAMED_TOOL_ENDPOINTS` in `src/itsl/named-tools.ts`.
+
+`get_shadow_ai` wraps CIPP's `ListShadowAI`: AI software on managed devices
+(Intune detected apps) and AI applications in Entra, matched against CIPP's AI
+catalog, with a risk rating, sanctioned status and 7-day sign-in usage.
+`list_copilot_usage` wraps `ListCopilotUsage`: `type` is `Adoption` (enabled vs
+active users per product, the default), `Trend` (per-date counts) or
+`UserDetail` (last activity per user per app), for a Graph `period` such as
+`D28` (default) or `D90`.
+
+- **Read-only, one tenant.** `allTenants` is rejected. Both endpoints need the
+  `Tenant.AI.Read` role on the CIPP API client. CIPP's sanction write
+  (`ExecShadowAISanction`) and Copilot settings are not exposed.
+- **Shadow AI reads CIPP's cache.** Only the sign-in lookup is live. If the
+  Intune or Entra cache has no rows (never synced, or a sync that returned
+  nothing), the response carries a warning: empty lists then mean no data, not no AI. Per-device and per-user rows are
+  dropped unless `detail=true`.
+- **Copilot reports can be empty without meaning zero usage.** A tenant with
+  no Copilot licences or report data, or missing `Reports.Read.All` via GDAP,
+  returns no rows, or an `Adoption` report whose counts are all null, and the
+  tool says so. CIPP falls back between `D28` and `D30` itself. `UserDetail`
+  returns at most `limit` rows (default 100, maximum 1000).
 
 ## Authentication Setup
 
@@ -285,4 +405,4 @@ Apache-2.0 — see [LICENSE](LICENSE)
 
 ## Contributing
 
-Issues and PRs welcome. This server is tracked against [wyre-technology/msp-claude-plugins#24](https://github.com/wyre-technology/msp-claude-plugins/issues/24).
+Issues and PRs welcome. This server is tracked against [WYRE-AI/msp-claude-plugins#24](https://github.com/WYRE-AI/msp-claude-plugins/issues/24).

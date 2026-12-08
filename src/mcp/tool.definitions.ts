@@ -172,7 +172,11 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       "⚠ HIGH-IMPACT. Edits an existing user's properties, which can include " +
       'directory attributes, usage location, and may grant or revoke roles or ' +
       'license eligibility. Reversible by editing again. ' +
-      'Confirm with the user before invoking.',
+      'Confirm with the user before invoking. CIPP rebuilds the UPN from the ' +
+      "account's current username + domain on every edit, so the current UPN " +
+      'is always resolved first (editing without it would rename the account). ' +
+      'That lookup is retried for ~10s when the user is not found yet, because ' +
+      'a just-created account can lag in Microsoft Graph.',
     annotations: {
       title: 'Edit user (high-impact)',
       readOnlyHint: false,
@@ -245,7 +249,10 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: 'cipp_reset_password',
     description:
       '⚠ HIGH-IMPACT. Resets a user\'s password, invalidating their current ' +
-      'password. Reversible by setting a new password. Confirm with the user before invoking.',
+      'password. CIPP always generates the new password itself (a caller cannot choose one) and returns it ' +
+      'in the response, or a PWPush link if PWPush is enabled in CIPP, so treat the response as a secret. ' +
+      'Optional mustChange (default false) sets forceChangePasswordNextSignIn so the user must change the password at next sign-in. ' +
+      'The previous password cannot be restored; resetting again issues another new one. Confirm with the user before invoking.',
     annotations: {
       title: 'Reset password (reversible)',
       readOnlyHint: false,
@@ -258,10 +265,10 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         tenantFilter: TENANT_FILTER_PROP,
         userId: USER_ID_PROP,
-        newPassword: {
-          type: 'string',
+        mustChange: {
+          type: 'boolean',
           description:
-            'The replacement password to set. If omitted, a random password is generated and returned in the response.',
+            'When true, the user must change the password at next sign-in (CIPP MustChange / forceChangePasswordNextSignIn). Defaults to false.',
         },
       },
       required: ['tenantFilter', 'userId'],
@@ -866,6 +873,151 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['tenantFilter'],
     },
   },
+  {
+    name: 'cipp_get_secure_score',
+    description:
+      "Read a tenant's Microsoft Secure Score live: latest points, percentage of the " +
+      'maximum, comparison with all tenants (basis AllTenants) and similarly sized tenants ' +
+      '(basis TotalSeats), the control-by-control achievement on that latest reading ' +
+      '(lowest completion first), and the recent daily history newest-first. There is no ' +
+      'dedicated CIPP list endpoint — this calls ListGraphRequest with Endpoint ' +
+      'security/secureScores. top defaults to 7 and caps at 90; it is sent with ' +
+      'NoPagination so it limits the series instead of only setting Graph\'s page size. ' +
+      "allTenants is rejected (CIPP's estate view is the nightly cache, not this call). " +
+      'An empty collection is reported as no reading, never as a score of zero. ' +
+      'Changing a control\'s state is not this tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description:
+            "Tenant domain name or ID. 'allTenants' is not supported — Secure Score is read " +
+            'live for one tenant. The estate view is CIPP\'s nightly cache.',
+        },
+        top: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 90,
+          description:
+            'How many of the most recent daily readings to return (default 7, the window ' +
+            "CIPP's Secure Score page charts; maximum 90). Sent as Graph $top together with " +
+            'NoPagination. A result that fills the limit carries a warning that older readings may exist.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'Get Microsoft Secure Score',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
+  {
+    name: 'cipp_list_secure_score_controls',
+    description:
+      'List a tenant\'s Microsoft Secure Score control profiles — the recommendation ' +
+      'catalog, not the achievement. Each profile includes title, category, rank, max ' +
+      'points, implementation cost, user impact, remediation, threats, compliance mappings, ' +
+      'and any non-default state updates (resolved by a third party, or ignored / risk ' +
+      'accepted). Calls ListGraphRequest with Endpoint security/secureScoreControlProfiles. ' +
+      'Use cipp_get_secure_score for the current score and which controls are complete. ' +
+      "allTenants is rejected. Read-only; CIPP's ExecUpdateSecureScore write is not exposed.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description:
+            "Tenant domain name or ID. 'allTenants' is not supported — control profiles are " +
+            'read live for one tenant.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'List Secure Score controls',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
+  {
+    name: 'cipp_get_shadow_ai',
+    description:
+      'Shadow AI overview for one tenant: which AI tools and apps CIPP can see, how risky its catalog ' +
+      "rates them, and whether they are sanctioned. Calls ListShadowAI, which matches CIPP's CACHED " +
+      'Intune detected apps (AI software on managed devices), Entra service principals and OAuth grants ' +
+      'against its curated AI catalog; only a 7-day sign-in lookup for matched apps is live (best effort: skipped without Entra P1, and limited to the first 15 matched apps, so activeUsersLast7Days and signInsLast7Days of 0 are not proof of no usage). Returns a ' +
+      'summary, counts by category and risk, topTools, detectedApps and consentedApps. If a cached ' +
+      'dataset has no rows (never synced, or a sync that returned nothing) the summary says so and a warning is added: empty lists then mean no data, not no AI. Whenever consentedApps is non-empty a warning also notes that zero sign-in counters do not establish zero activity. ' +
+      'By default per-device and per-user rows are dropped (counts stay); set detail=true to keep them. ' +
+      'allTenants is rejected. Read-only; needs the Tenant.AI.Read role in CIPP. ' +
+      'Marking a tool sanctioned (ExecShadowAISanction) is not exposed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID. 'allTenants' is not supported.",
+        },
+        detail: {
+          type: 'boolean',
+          description:
+            'Keep managedDevices (per detected app) and applicationUsers (per consented app). ' +
+            'Defaults to false because both grow with the tenant.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'Get Shadow AI overview',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
+  {
+    name: 'cipp_list_copilot_usage',
+    description:
+      'Microsoft 365 Copilot usage for one tenant, from CIPP ListCopilotUsage (Graph Copilot usage ' +
+      'reports). type=Adoption (default) gives enabled vs active users per product (Any App, Microsoft Teams, ' +
+      'Word, Excel, PowerPoint, Outlook, OneNote, Loop, Copilot Chat); type=Trend gives per-date ' +
+      "active/enabled user counts; type=UserDetail gives each user's last Copilot activity per app. " +
+      'period is a Graph period such as D28 (default) or D90; CIPP falls back between D28 and D30 automatically. ' +
+      'An empty result, or an Adoption report whose counts are all null, is reported with a warning and is not zero usage. allTenants is rejected. ' +
+      'Read-only; needs the Tenant.AI.Read role in CIPP. Copilot admin settings are not covered.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID. 'allTenants' is not supported.",
+        },
+        type: {
+          type: 'string',
+          enum: ['Adoption', 'Trend', 'UserDetail'],
+          description: 'Which report to read. Defaults to Adoption.',
+        },
+        period: {
+          type: 'string',
+          pattern: '^D\\d{1,3}$',
+          description: 'Graph report period, e.g. D7, D28 (default), D30, D90.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 1000,
+          description:
+            'Maximum rows returned (default 100). Mostly matters for UserDetail, which has one row per licensed user.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'List Copilot usage',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
 
   // -------------------------------------------------------------------------
   // Applications tools
@@ -1240,8 +1392,14 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
     'cipp_set_out_of_office',
     'cipp_set_email_forwarding',
   ],
-  security: ['cipp_list_conditional_access_policies', 'cipp_list_named_locations'],
+  security: [
+    'cipp_list_conditional_access_policies',
+    'cipp_list_named_locations',
+    'cipp_get_secure_score',
+    'cipp_list_secure_score_controls',
+  ],
   applications: ['cipp_list_enterprise_apps'],
+  ai: ['cipp_get_shadow_ai', 'cipp_list_copilot_usage'],
   standards: [
     'cipp_list_standards',
     'cipp_run_standards_check',

@@ -7,7 +7,7 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { validateArgumentValues } from '../itsl/values.js';
 import { canonicaliseTenantArgs } from '../itsl/tenant.js';
 import { frameResult, truncateError, tenantOf } from '../itsl/frame.js';
-import { CippService, OutOfOfficeInput } from '../services/cipp.service.js';
+import { CippService, CopilotUsageType, OutOfOfficeInput } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { TOOL_DEFINITIONS } from '../mcp/tool.definitions.js';
 import {
@@ -259,12 +259,12 @@ export class CippToolHandler {
         }
 
         case 'cipp_reset_password': {
-          const { tenantFilter, userId, newPassword } = args as {
+          const { tenantFilter, userId, mustChange } = args as {
             tenantFilter: string;
             userId: string;
-            newPassword?: string;
+            mustChange?: boolean;
           };
-          result = await this.cippService.resetPassword(tenantFilter, userId, newPassword);
+          result = await this.cippService.resetPassword(tenantFilter, userId, mustChange ?? false);
           break;
         }
 
@@ -444,6 +444,18 @@ export class CippToolHandler {
           break;
         }
 
+        case 'cipp_get_secure_score': {
+          const { tenantFilter, top } = args as { tenantFilter: string; top?: number };
+          result = await this.cippService.getSecureScore(tenantFilter, { top });
+          break;
+        }
+
+        case 'cipp_list_secure_score_controls': {
+          const { tenantFilter } = args as { tenantFilter: string };
+          result = await this.cippService.listSecureScoreControls(tenantFilter);
+          break;
+        }
+
         // -----------------------------------------------------------------------
         // Applications
         // -----------------------------------------------------------------------
@@ -453,6 +465,26 @@ export class CippToolHandler {
             includeBuiltIn?: boolean;
           };
           result = await this.cippService.listEnterpriseApps(tenantFilter, { includeBuiltIn });
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // Shadow AI and Copilot usage
+        // -----------------------------------------------------------------------
+        case 'cipp_get_shadow_ai': {
+          const { tenantFilter, detail } = args as { tenantFilter: string; detail?: boolean };
+          result = await this.cippService.getShadowAi(tenantFilter, { detail });
+          break;
+        }
+
+        case 'cipp_list_copilot_usage': {
+          const { tenantFilter, type, period, limit } = args as {
+            tenantFilter: string;
+            type?: CopilotUsageType;
+            period?: string;
+            limit?: number;
+          };
+          result = await this.cippService.listCopilotUsage(tenantFilter, { type, period, limit });
           break;
         }
 
