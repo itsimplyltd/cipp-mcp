@@ -186,7 +186,7 @@ Tool categories:
 - Users: list users, sign-in logs, MFA status, BEC check
 - Groups: list Azure AD groups
 - Mailboxes: list mailboxes, permissions, sizes, trusted and blocked senders
-- Security: Conditional Access policies, named locations
+- Security: Conditional Access policies, named locations, Microsoft Secure Score (one tenant; allTenants is rejected)
 - Standards: compliance standards, BPA results, domain health
 - Licenses: per-tenant and CSP-level license reporting
 - Alerts: audit logs and alert queue

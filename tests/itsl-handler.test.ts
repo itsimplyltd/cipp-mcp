@@ -106,11 +106,13 @@ describe('named tools: tier from the CIPP endpoint they call', () => {
     }
   });
 
-  it('the 31 GET-only read named tools are read tier; the 2 POST-read tools are disabled (rule 3)', () => {
+  it('the GET-only read named tools are read tier; the POST-read tools and the unreviewed Shadow AI / Copilot tools are disabled (rule 3)', () => {
     const nonWrite = TOOL_DEFINITIONS.map((t) => t.name).filter((n) => !WYRE_WRITE_TOOLS.includes(n));
-    expect(nonWrite).toHaveLength(33);
+    expect(nonWrite).toHaveLength(37);
+    // Shadow AI / Copilot usage came from the 2026-11-29 upstream sync and are not reviewed for the read tier.
+    const unreviewed = ['cipp_get_shadow_ai', 'cipp_list_copilot_usage'];
     for (const t of nonWrite) {
-      expect(namedToolTier(t)).toBe(POST_READ_NAMED_TOOLS.includes(t) ? 'disabled' : 'read');
+      expect(namedToolTier(t)).toBe(POST_READ_NAMED_TOOLS.includes(t) || unreviewed.includes(t) ? 'disabled' : 'read');
     }
   });
 
@@ -164,7 +166,7 @@ describe('tools/list is filtered by tier', () => {
       for (const w of WRITE_ONLY_META_TOOLS) expect(names.includes(w)).toBe(ctx.tier === 'write');
       expect(names).toContain('cipp_list_users');
       expect(names).toContain('cipp_list_tenants');
-      expect(names).toHaveLength(31 + META_TOOL_NAMES.length - (ctx.tier === 'write' ? 0 : WRITE_ONLY_META_TOOLS.length));
+      expect(names).toHaveLength(33 + META_TOOL_NAMES.length - (ctx.tier === 'write' ? 0 : WRITE_ONLY_META_TOOLS.length));
       for (const t of POST_READ_NAMED_TOOLS) expect(names).not.toContain(t);
     }
   });
@@ -294,7 +296,7 @@ describe('source guards: the named-tool table cannot go stale', () => {
     const table = Object.keys(NAMED_TOOL_ENDPOINTS);
     expect(new Set(cases)).toEqual(new Set(table));
     expect(new Set(TOOL_DEFINITIONS.map((t) => t.name))).toEqual(new Set(table));
-    expect(table).toHaveLength(47);
+    expect(table).toHaveLength(51);
   });
 
   it('only the tier-checked path calls CippService.callEndpoint', () => {
