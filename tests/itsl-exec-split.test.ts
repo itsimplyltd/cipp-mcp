@@ -32,7 +32,7 @@ afterEach(() => jest.restoreAllMocks());
 
 const handler = (ctx: ToolContext) => new CippToolHandler(svc, new Logger('error'), ctx);
 const text = (r: { content: Array<{ text: string }> }) => r.content[0]!.text;
-const body = (r: { content: Array<{ text: string }> }) => text(r).split('\n').slice(1).join('\n');
+const body = (r: { content: Array<{ text: string }> }) => text(r).split('\n').slice(2, -2).join('\n');
 const cippCalls = () =>
   fetchMock.mock.calls.map(([u]) => u).filter((u) => u.startsWith('https://cipp.example/api/') && !isSpecLoadUrl(u));
 const names = (ctx: ToolContext) => handler(ctx).getToolDefinitions().map((t) => t.name);
@@ -142,7 +142,7 @@ describe('cipp_exec_write', () => {
     expect(bad.isError).toBe(true);
     expect(cippCalls()).toEqual([]);
     const ok = await handler(WRITE).handleToolCall('cipp_exec_write', { name: 'ExecCIPPDBCache', arguments: { Name: 'x', tenantFilter: 'aviva.org.nz' } });
-    expect(text(ok).split('\n')[0]).toMatch(/^\[CIPP data for tenant aviva\.org\.nz /);
+    expect(text(ok).split('\n')[1]).toMatch(/^\[CIPP data for tenant aviva\.org\.nz /);
   });
 });
 

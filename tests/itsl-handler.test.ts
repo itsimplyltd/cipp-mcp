@@ -89,7 +89,7 @@ const cippCalls = (): string[] =>
 
 const handler = (ctx: ToolContext) => new CippToolHandler(svc, logger, ctx);
 const text = (r: { content: Array<{ text: string }> }) => r.content[0]!.text;
-const body = (r: { content: Array<{ text: string }> }) => r.content[0]!.text.slice(r.content[0]!.text.indexOf(String.fromCharCode(10)) + 1);
+const body = (r: { content: Array<{ text: string }> }) => r.content[0]!.text.split(String.fromCharCode(10)).slice(2, -2).join(String.fromCharCode(10));
 
 beforeEach(() => {
   catalogueStore.reset();

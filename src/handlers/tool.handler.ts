@@ -73,7 +73,7 @@ export class CippToolHandler {
   }
 
   /**
-   * Every result is framed as untrusted tenant data, and an error from CIPP is
+   * Every result is wrapped as untrusted tenant data, and an error from CIPP is
    * echoed truncated to 500 characters (also framed). Unknown tools still throw.
    */
   async handleToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {

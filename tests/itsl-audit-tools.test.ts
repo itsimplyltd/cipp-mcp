@@ -80,7 +80,7 @@ afterEach(() => jest.restoreAllMocks());
 
 const handler = (ctx: ToolContext) => new CippToolHandler(svc, new Logger('error'), ctx);
 const text = (r: { content: Array<{ text: string }> }) => r.content[0]!.text;
-const json = (r: { content: Array<{ text: string }> }) => JSON.parse(text(r).split('\n').slice(1).join('\n'));
+const json = (r: { content: Array<{ text: string }> }) => JSON.parse(text(r).split('\n').slice(2, -2).join('\n'));
 const run = (tool: string, args: Record<string, unknown> = OK, ctx = READ) => handler(ctx).handleToolCall(tool, args);
 
 const AUTHZ = 'cipp_get_authorization_policy';
@@ -263,7 +263,7 @@ describe('the exact CIPP request of each tool', () => {
       for (const ctx of [READ, WRITE]) {
         const res = await run(tool, ARGS[tool]!, ctx);
         expect(res.isError).toBeUndefined();
-        expect(text(res)).toMatch(/^\[CIPP data for tenant client\.example/);
+        expect(text(res)).toMatch(/^<cipp-data>\n\[CIPP data for tenant client\.example/);
       }
     }
   });
@@ -575,7 +575,7 @@ describe('projection: unknown fields are dropped, credential values never appear
     graph['oauth2permissiongrants'] = new Error('x'.repeat(2000));
     const res = await run(GRANTS);
     expect(res.isError).toBe(true);
-    expect(text(res).length).toBeLessThan(700);
+    expect(text(res).length).toBeLessThan(1000);
   });
 });
 
