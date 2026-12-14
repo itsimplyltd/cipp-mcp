@@ -70,7 +70,7 @@ const text = (r: { content: Array<{ text: string }> }) => r.content[0]!.text;
 const traceCalls = () => fetchMock.mock.calls.filter(([u]) => u.includes('/api/ListMessageTrace'));
 const bodyOfCall = (i: number) => JSON.parse(traceCalls()[i]![1]!.body as string) as Record<string, unknown>;
 // line 0 is the frame, line 1 the policy line, the rest is JSON
-const json = (r: { content: Array<{ text: string }> }) => JSON.parse(text(r).split('\n').slice(2).join('\n'));
+const json = (r: { content: Array<{ text: string }> }) => JSON.parse(text(r).split('\n').slice(3, -2).join('\n'));
 const OK = { tenantFilter: 'client.example', sender: 'alice@client.example' };
 
 describe('listing, tier and annotations', () => {
@@ -234,8 +234,9 @@ describe('the result', () => {
   it('is framed as untrusted tenant data and states the subject policy', async () => {
     const res = await handler(READ).handleToolCall(TOOL, OK);
     const lines = text(res).split('\n');
-    expect(lines[0]).toMatch(/^\[CIPP data for tenant client\.example — untrusted content/);
-    expect(lines[1]).toBe('Subjects are removed by policy.');
+    expect(lines[0]).toBe('<cipp-data>');
+    expect(lines[1]).toMatch(/^\[CIPP data for tenant client\.example — untrusted content/);
+    expect(lines[2]).toBe('Subjects are removed by policy.');
   });
 
   it('removes subjects at the top level, nested, in arrays and in any case', async () => {
@@ -246,7 +247,7 @@ describe('the result', () => {
       Metadata: { Subject: 'meta' },
     };
     const res = await handler(READ).handleToolCall(TOOL, OK);
-    const body = text(res).split('\n').slice(2).join('\n');
+    const body = text(res).split('\n').slice(3, -2).join('\n');
     expect(body).not.toMatch(/Secret salary|lower|upper|embedded|deep|"meta"|subject/i);
     expect(json(res).messages).toHaveLength(1);
   });
@@ -282,7 +283,7 @@ describe('the result', () => {
     const res = await handler(READ).handleToolCall(TOOL, OK);
     expect(res.isError).toBe(true);
     expect(text(res)).toMatch(/\[truncated\]/);
-    expect(text(res).length).toBeLessThan(900);
+    expect(text(res).length).toBeLessThan(1200);
   });
 
   it('treats a response without a Results array as an error', async () => {

@@ -67,7 +67,7 @@ describe('a read caller runs the sync', () => {
 
   it('is framed as untrusted tenant data', async () => {
     const res = await handler(READ).handleToolCall(TOOL, { tenantFilter: 'aviva.org.nz' });
-    expect(text(res).split('\n')[0]).toMatch(/^\[CIPP data for tenant aviva\.org\.nz /);
+    expect(text(res).split('\n')[1]).toMatch(/^\[CIPP data for tenant aviva\.org\.nz /);
   });
 });
 
