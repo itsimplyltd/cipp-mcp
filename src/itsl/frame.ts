@@ -31,6 +31,8 @@ export function truncateError(message: string): string {
 
 export const DATA_TAG = 'cipp-data';
 const CLOSE_TAG = `</${DATA_TAG}>`;
+// Any case, and spaces before the tag name or the '>', so a variant a model might still read as a close is neutralised too.
+const CLOSE_TAG_ANY_CASE = new RegExp(`<\\s*/\\s*${DATA_TAG}\\s*>`, 'gi');
 const ESCAPED_CLOSE_TAG = `&lt;/${DATA_TAG}&gt;`;
 
 /** Prose placed after the closing tag, so the boundary is stated where the model reads it. */
@@ -41,7 +43,7 @@ export const DATA_TRAILER =
 
 /** Neutralise any closing tag inside the payload, so the first closing tag is always the real one. */
 export function escapeClosingTag(payload: string): string {
-  return payload.split(CLOSE_TAG).join(ESCAPED_CLOSE_TAG);
+  return payload.replace(CLOSE_TAG_ANY_CASE, ESCAPED_CLOSE_TAG);
 }
 
 /**
