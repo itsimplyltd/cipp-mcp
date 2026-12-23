@@ -829,8 +829,8 @@ export class CippService {
     let retriedAlternate = false;
     if (fallbackScope) {
       retriedAlternate = true;
-      // Release the rejected response body before opening the retry.
-      await response.text().catch(() => undefined);
+      // Drop the rejected response body unread before opening the retry, so it cannot escape the size limit.
+      await response.body?.cancel().catch(() => undefined);
       // Drop the pin before the retry so a rejected audience cannot outlive
       // this call. `fallbackScope` was chosen from `attemptedScope`, not from
       // the pin, which another request may already have changed.

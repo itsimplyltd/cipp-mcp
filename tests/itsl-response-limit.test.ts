@@ -108,6 +108,24 @@ describe('CippService with a response over the limit', () => {
     expect(seen.cancelled).toBe(true);
   });
 
+  it('does not download the body of a 401 before retrying', async () => {
+    const rejected = streamed(1000, 401);
+    const token = { access_token: 'x', expires_in: 3600 };
+    let apiCalls = 0;
+    global.fetch = jest.fn(async (url: string) => {
+      if (!String(url).startsWith('https://cipp.example.com')) return jsonResponse(token);
+      apiCalls += 1;
+      return apiCalls === 1 ? rejected.response : jsonResponse([{ id: 1 }]);
+    }) as unknown as typeof fetch;
+    const oauth = new CippService(
+      { cipp: { baseUrl: 'https://cipp.example.com', tenantId: 't', clientId: 'c', clientSecret: 's' } },
+      logger as never
+    );
+    await expect(oauth.callEndpoint('GET', 'ListUsers')).resolves.toEqual([{ id: 1 }]);
+    expect(apiCalls).toBe(2);
+    expect(rejected.seen).toEqual({ pulled: 0, cancelled: true });
+  });
+
   it('leaves a normal response alone', async () => {
     respondWith(jsonResponse([{ id: 1 }]));
     await expect(service().callEndpoint('GET', 'ListUsers')).resolves.toEqual([{ id: 1 }]);
