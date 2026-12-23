@@ -263,6 +263,7 @@ user=<upn>")`.
 | `CONDUIT_S2S_SECRET` | S2S secret, required in HTTP mode (at least 32 characters; the server refuses to start without it) |
 | `ITSL_S2S_MIN_VERSION` | Minimum S2S version: `2` (default) or `3`. `1` is not a valid setting for this backend: the floor is 2 in code, so a value of 1 is silently raised to 2 and v1 is never accepted. Anything that is not 1 to 3 counts as 3. |
 | `ITSL_REQUIRE_USER_TOKEN` | `true`: any request without `x-user-token` gets 401 |
+| `CIPP_MAX_RESPONSE_BYTES` | Largest CIPP response accepted, in bytes (default 10485760, 10 MB). A bigger one is abandoned while downloading and the caller is told to narrow the request. Invalid values use the default. |
 | `ITSL_SPEC_GITHUB_REPO` | Fallback spec repo (default `KelvinTegelaar/CIPP-API`) |
 
 The catalogue is projected from CIPP's OpenAPI document (read from GitHub for the version `GetVersion` reports) at first use and then on the first request after each 6-hour expiry, using that request's caller; there is no background timer. If that exact version is not published, the nearest earlier patch of the same major.minor release is used (11.6.0 for 11.6.1), never a newer one or another minor, and `cipp_search_tools` results carry a `catalogueNote` saying so. The exact version is then looked for again every hour.
