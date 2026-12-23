@@ -38,6 +38,16 @@ export const NAMED_TOOL_ENDPOINTS: Readonly<Record<string, readonly string[]>> =
   // for the catalogue; this virtual key (text after '#' is ignored when matching service calls)
   // lets the one hard-coded named use keep its read tier.
   cipp_list_enterprise_apps: ['ListGraphRequest#servicePrincipals'],
+  // Secure Score: fixed GETs of security/secureScores and security/secureScoreControlProfiles built inside
+  // CippService (virtual keys, like cipp_list_enterprise_apps; 'ListGraphRequest' itself stays BLOCKED for the catalogue).
+  cipp_get_secure_score: ['ListGraphRequest#secureScores'],
+  cipp_list_secure_score_controls: ['ListGraphRequest#secureScoreControlProfiles'],
+  // Shadow AI / Copilot usage (synced from WYRE-AI upstream 2026-11-29): NOT reviewed for the read tier here.
+  // ListCopilotUsage can return per-person activity (type=UserDetail) and the policy already refuses the
+  // per-person Copilot cache endpoints, so these two have no entry in KNOWN_ENDPOINT_ROLES and compute to
+  // 'disabled'. To enable them after review, add the endpoints to KNOWN_ENDPOINT_ROLES (Tenant.AI.Read) or REVIEWED.
+  cipp_get_shadow_ai: ['ListShadowAI'],
+  cipp_list_copilot_usage: ['ListCopilotUsage'],
   cipp_list_standards: ['ListStandards'],
   cipp_run_standards_check: ['ExecStandardsRun'],
   cipp_list_standard_templates: ['listStandardTemplates'],
@@ -110,6 +120,8 @@ export const KNOWN_ENDPOINT_ROLES: Readonly<Record<string, string | undefined>> 
   ListConditionalAccessPolicies: 'Tenant.ConditionalAccess.Read',
   ListNamedLocations: 'Tenant.ConditionalAccess.Read',
   'ListGraphRequest#servicePrincipals': 'CIPP.Core.Read',
+  'ListGraphRequest#secureScores': 'CIPP.Core.Read',
+  'ListGraphRequest#secureScoreControlProfiles': 'CIPP.Core.Read',
   'ListGraphRequest#authorizationPolicy': 'CIPP.Core.Read',
   'ListGraphRequest#oauth2PermissionGrants': 'CIPP.Core.Read',
   'ListGraphRequest#appRoleAssignments': 'CIPP.Core.Read',
@@ -118,6 +130,9 @@ export const KNOWN_ENDPOINT_ROLES: Readonly<Record<string, string | undefined>> 
   'ListGraphRequest#adminConsentRequestPolicy': 'CIPP.Core.Read',
   'ListGraphRequest#crossTenantAccessPolicy': 'CIPP.Core.Read',
   ListDBCache: 'CIPP.Core.Read',
+  // Unreviewed for the read tier (see NAMED_TOOL_ENDPOINTS): no role here, so both compute to 'disabled'.
+  ListShadowAI: undefined,
+  ListCopilotUsage: undefined,
   ListStandards: 'Tenant.Standards.Read',
   ExecStandardsRun: 'Tenant.Standards.ReadWrite',
   listStandardTemplates: 'Tenant.Standards.Read',
