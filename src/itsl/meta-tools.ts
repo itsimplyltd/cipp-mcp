@@ -131,7 +131,7 @@ export const META_TOOL_DEFINITIONS: MetaToolDefinition[] = [
   {
     name: 'cipp_graph_request',
     description:
-      "Run a read-only Microsoft Graph GET against a tenant through CIPP (ListGraphRequest). Provide the tenant and a Graph path under an allowed collection (users, groups, devices, servicePrincipals, applications, domains, organization, subscribedSkus, directoryRoles, roleManagement/directory, identity/conditionalAccess, policies, auditLogs, reports, security/alerts_v2, security/incidents, deviceManagement/managedDevices|deviceCompliancePolicies|deviceConfigurations, teams, sites), plus optional select, filter, top, expand (the OData options, written without the $). Functions, actions, secrets and authentication methods are refused.",
+      "Run a read-only Microsoft Graph GET against a tenant through CIPP (ListGraphRequest). Provide the tenant and a Graph path under an allowed collection (users, groups, devices, servicePrincipals, applications, domains, organization, subscribedSkus, directoryRoles, roleManagement/directory, identity/conditionalAccess, policies, auditLogs, reports, security/alerts_v2, security/incidents, deviceManagement/managedDevices|deviceCompliancePolicies|deviceConfigurations, teams, sites), plus optional select, filter, top, expand (the OData options, written without the $). Very large results are refused: for auditLogs and other big collections give a short date range in filter and only the fields you need in select. Functions, actions, secrets and authentication methods are refused.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,7 +139,7 @@ export const META_TOOL_DEFINITIONS: MetaToolDefinition[] = [
         endpoint: { type: 'string', description: "Graph path, e.g. 'users' or 'security/alerts_v2'." },
         select: { type: 'string', description: 'OData $select.' },
         filter: { type: 'string', description: 'OData $filter.' },
-        top: { type: 'number', description: 'OData $top, 1 to 999.' },
+        top: { type: 'number', description: 'OData $top, 1 to 999. This is a page size: CIPP still returns every page, so it does not limit the result.' },
         expand: { type: 'string', description: 'OData $expand.' },
         format: { type: 'string', description: "OData $format; only 'application/json'." },
         Version: { type: 'string', description: "'v1.0' (default) or 'beta'." },

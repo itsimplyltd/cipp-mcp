@@ -1,4 +1,4 @@
-// Modified by IT Simply Ltd, 2026: added callEndpoint, a path-validated passthrough used only by the tier-checked catalogue tools (src/itsl/)
+// Modified by IT Simply Ltd, 2026: added callEndpoint, a path-validated passthrough used only by the tier-checked catalogue tools (src/itsl/); response bodies are read through a size limit (src/itsl/response-limit.ts)
 // CIPP API Service
 // Wraps all HTTP calls to the CIPP Azure Function App.
 // All endpoints live at {baseUrl}/api/{FunctionName} and are authenticated
@@ -7,6 +7,7 @@
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { Logger } from '../utils/logger.js';
 import { TokenProvider } from './token.service.js';
+import { maxResponseBytes, readTextWithin, ResponseTooLargeError } from '../itsl/response-limit.js';
 import {
   toBytes,
   formatBytes,
@@ -851,7 +852,7 @@ export class CippService {
     if (!response.ok) {
       let responseBody = '';
       try {
-        responseBody = await response.text();
+        responseBody = await readTextWithin(response, maxResponseBytes());
       } catch {
         // ignore read errors; we already have the status code
       }
@@ -871,7 +872,21 @@ export class CippService {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await readTextWithin(response, maxResponseBytes());
+    } catch (err) {
+      if (!(err instanceof ResponseTooLargeError)) throw err;
+      this.logger.warn('CIPP response over the size limit', { method, endpoint: path.split('?')[0], limitBytes: err.limit });
+      // The request itself was accepted, so a write must not read as a failure that is safe to retry.
+      const accepted = method === 'GET' ? '' : ' CIPP accepted the request, so it may have taken effect: check before repeating it.';
+      throw new McpError(
+        ErrorCode.InternalError,
+        `The CIPP response was over this server's ${formatBytes(err.limit)} limit, so nothing was returned.${accepted} ` +
+          'Ask for less: one tenant instead of AllTenants, a shorter date range or tighter filter, or fewer fields with select. ' +
+          'Lowering top does not help, because CIPP returns every page.'
+      );
+    }
     if (text.trim() === '') {
       // Some CIPP endpoints legitimately return HTTP 200 with an empty body.
       // Treat that as "no content" rather than crashing on a JSON parse error.
