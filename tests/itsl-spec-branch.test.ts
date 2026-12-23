@@ -67,7 +67,8 @@ describe('github-branch-matching-version', () => {
       [`${RAW}/dev/Config/openapi.json`]: fixture,
     });
     await expect(t.get()).rejects.toThrow(/no branch matches the reported CIPP version 11\.0\.2 \(master: 10\.9\.1; dev: 11\.1\.0\)/);
-    expect(t.calls.some((u) => u.endsWith('/Config/openapi.json') && !u.includes('/11.0.2/'))).toBe(false);
+    // Only 11.0.x release tags are asked for a spec; neither branch is, because both are another minor release.
+    expect(t.calls.filter((u) => u.endsWith('/Config/openapi.json') && !u.includes('/11.0.'))).toEqual([]);
   });
 
   it('requires an EXACT match (no prefix or suffix tolerance)', async () => {

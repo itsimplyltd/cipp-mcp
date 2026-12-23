@@ -30,6 +30,10 @@ export interface Catalogue {
   entries: Map<string, CatalogueEntry>; // key: lower-cased name
   builtAt: number;
   source: string;
+  /** The CIPP version the spec was published for, if the source knows it. */
+  version?: string;
+  /** Set only when no spec for the running version is published and an earlier patch release is used instead. */
+  runningVersion?: string;
 }
 
 type Json = Record<string, unknown>;
@@ -228,6 +232,7 @@ export function searchEntries(
   return {
     total: scored.length,
     offset,
+    ...(cat.runningVersion !== undefined ? { catalogueNote: earlierPatchNote(cat) } : {}),
     results: scored.slice(offset, offset + limit).map(({ e }) => ({
       name: e.name,
       category: e.category,
@@ -237,6 +242,28 @@ export function searchEntries(
       summary: e.summary,
     })),
   };
+}
+
+/** One line for callers when the catalogue is for an earlier patch release than the CIPP they are talking to. */
+export function earlierPatchNote(cat: Catalogue): string {
+  return `CIPP is running ${cat.runningVersion}, but the endpoint list for that version could not be found. This list is for ${cat.version}, so endpoints added or changed since then may be missing or out of date.`;
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+/** `major.minor.patch` exactly, or undefined. */
+function parseVersion(v: string | undefined): [number, number, number] | undefined {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v?.trim() ?? '');
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
+}
+
+/** `a` is an earlier patch of the same major.minor release as `b`. Never true for an equal or newer `a`, or another minor. */
+export function isEarlierPatch(a: string | undefined, b: string | undefined): boolean {
+  const x = parseVersion(a);
+  const y = parseVersion(b);
+  return !!x && !!y && x[0] === y[0] && x[1] === y[1] && x[2] < y[2];
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +276,8 @@ export interface SpecFetcher {
   fetch(): Promise<unknown>;
   /** The CIPP version this source is matched to, if known (for the success log). */
   version?: () => string | undefined;
+  /** Set by a source that serves an earlier patch release: the version CIPP is really running. */
+  runningVersion?: () => string | undefined;
 }
 
 export interface CatalogueLogger {
@@ -258,6 +287,8 @@ export interface CatalogueLogger {
 }
 
 export const CATALOGUE_TTL_MS = 6 * 60 * 60 * 1000;
+/** An earlier-patch catalogue is a stand-in, so the exact version is looked for again sooner. */
+export const EARLIER_PATCH_TTL_MS = 60 * 60 * 1000;
 const FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 
 /**
@@ -313,7 +344,8 @@ export class CatalogueStore {
 
   async get(fetchers: readonly SpecFetcher[], logger: CatalogueLogger): Promise<Catalogue> {
     const now = this.clock();
-    if (this.current && now - this.current.builtAt < this.ttlMs) return this.current;
+    const ttl = this.current?.runningVersion !== undefined ? Math.min(this.ttlMs, EARLIER_PATCH_TTL_MS) : this.ttlMs;
+    if (this.current && now - this.current.builtAt < ttl) return this.current;
     // Within the back-off after a failure, do not hit CIPP and GitHub (60 unauthenticated
     // calls/hour) again: serve the stale copy, or repeat the last error if there is none.
     if (this.lastError !== undefined && now - this.lastFailureAt < FAILURE_BACKOFF_MS) {
@@ -336,9 +368,20 @@ export class CatalogueStore {
     for (const f of fetchers) {
       try {
         const cat = projectSpec(await f.fetch(), f.name, this.clock());
-        this.lastVersion = f.version?.();
         if (cat.entries.size === 0) throw new Error('spec contained no usable paths');
+        const version = f.version?.();
+        const runningVersion = f.runningVersion?.();
         const prev = this.current;
+        // An earlier-patch spec is a last resort: a passing GitHub fault must not replace a closer one already loaded.
+        if (runningVersion !== undefined && isEarlierPatch(version, prev?.version)) {
+          throw new Error(`the loaded catalogue (${prev?.version}) is newer than ${version}`);
+        }
+        this.lastVersion = version;
+        if (version !== undefined) cat.version = version;
+        if (runningVersion !== undefined) {
+          cat.runningVersion = runningVersion;
+          logger.warn('CIPP catalogue is for an earlier patch release', { running: runningVersion, using: version });
+        }
         this.current = cat;
         this.logNew(cat, logger);
         this.logTierDrift(prev, cat, logger);
@@ -419,6 +462,8 @@ async function fetchJson(url: string, fetchImpl: typeof fetch): Promise<unknown>
 }
 
 const HISTORY_MAX_COMMITS = 30;
+/** How many patch releases back source 4 looks. */
+const MAX_EARLIER_PATCHES = 10;
 
 /** GitHub REST API GET (unauthenticated); a 403/429 is a rate limit and is reported as one. */
 async function fetchGithubApi(url: string, fetchImpl: typeof fetch): Promise<unknown> {
@@ -444,6 +489,9 @@ async function fetchGithubApi(url: string, fetchImpl: typeof fetch): Promise<unk
  *     equals the reported version exactly, found through the GitHub commits API (unauthenticated,
  *     read-only, at most 30 commits per branch). CIPP-API stopped publishing releases and tags
  *     after 10.9.1 and the branches run ahead of the deployed version, so (1) and (2) may not match.
+ *  4. The nearest EARLIER PATCH of the same major.minor release, only when 1 to 3 all failed. Hosted CIPP can run a
+ *     hotfix that is never pushed to the repo (11.6.1 on 2026-12-19), which would otherwise leave no catalogue at
+ *     all after a restart. Never a newer version and never another minor. Search results say so (earlierPatchNote).
  * Our own CIPP has no `ListOpenApiSpec` endpoint and upstream publishes no release asset, so neither is tried.
  *
  * The returned fetchers are built per request (see loadCatalogue), so the GetVersion memo below lives
@@ -466,6 +514,11 @@ export function defaultSpecFetchers(api: SpecApi, fetchImpl: typeof fetch = fetc
   let tagUsed: string | undefined;
   let matched: string | undefined;
   let historyMatched: string | undefined;
+  let earlierUsed: string | undefined;
+  let running: string | undefined;
+  // Every ref whose version sources 2 and 3 read, in the order read (master before dev, newest commit first), so
+  // source 4 needs no second walk of the history.
+  const refs: Array<{ version: string; ref: string }> = [];
   return [
     {
       name: 'github-tag-file',
@@ -492,6 +545,7 @@ export function defaultSpecFetchers(api: SpecApi, fetchImpl: typeof fetch = fetc
             continue;
           }
           seen.push(`${branch}: ${have}`);
+          refs.push({ version: have, ref: branch });
           if (have === want) {
             const spec = await fetchJson(`https://raw.githubusercontent.com/${repo}/${branch}/Config/openapi.json`, fetchImpl);
             matched = want;
@@ -538,10 +592,40 @@ export function defaultSpecFetchers(api: SpecApi, fetchImpl: typeof fetch = fetc
               historyMatched = want;
               return spec;
             }
+            refs.push({ version: have, ref: sha });
           }
           seen.push(`${branch}: no match in the last ${shas.length} version_latest.txt commits`);
         }
         throw new Error(`no commit history matches the reported CIPP version ${want} (${seen.join('; ')})`);
+      },
+    },
+    {
+      name: 'github-earlier-patch',
+      version: () => earlierUsed,
+      runningVersion: () => running,
+      fetch: async () => {
+        const want = await reported();
+        const [major, minor, patch] = parseVersion(want) ?? [0, 0, 0];
+        const lowest = Math.max(0, patch - MAX_EARLIER_PATCHES);
+        for (let p = patch - 1; p >= lowest; p--) {
+          const version = `${major}.${minor}.${p}`;
+          // The release tag is the released code. A commit is next best: the newest one read that still carries this
+          // version. A branch head comes last, because it can hold work merged after the release.
+          const found = refs.filter((r) => r.version === version).map((r) => r.ref);
+          const candidates = [version, ...found.filter((r) => !branches.includes(r)), ...found.filter((r) => branches.includes(r))];
+          for (const ref of new Set(candidates)) {
+            let spec: unknown;
+            try {
+              spec = await fetchJson(`https://raw.githubusercontent.com/${repo}/${ref}/Config/openapi.json`, fetchImpl);
+            } catch {
+              continue; // not published at this ref: try the next one
+            }
+            earlierUsed = version;
+            running = want;
+            return spec;
+          }
+        }
+        throw new Error(`no earlier ${major}.${minor} patch release is published for the reported CIPP version ${want}`);
       },
     },
   ];

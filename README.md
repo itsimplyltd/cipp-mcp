@@ -265,7 +265,7 @@ user=<upn>")`.
 | `ITSL_REQUIRE_USER_TOKEN` | `true`: any request without `x-user-token` gets 401 |
 | `ITSL_SPEC_GITHUB_REPO` | Fallback spec repo (default `KelvinTegelaar/CIPP-API`) |
 
-The catalogue is projected from CIPP's OpenAPI document (read from GitHub for the version `GetVersion` reports) at first use and then on the first request after each 6-hour expiry, using that request's caller; there is no background timer.
+The catalogue is projected from CIPP's OpenAPI document (read from GitHub for the version `GetVersion` reports) at first use and then on the first request after each 6-hour expiry, using that request's caller; there is no background timer. If that exact version is not published, the nearest earlier patch of the same major.minor release is used (11.6.0 for 11.6.1), never a newer one or another minor, and `cipp_search_tools` results carry a `catalogueNote` saying so. The exact version is then looked for again every hour.
 CIPP-API is AGPL-3.0: this repository never contains its `openapi.json` or code.
 
 Graph is reachable only through `cipp_graph_request`, which builds the CIPP call itself from an

@@ -139,9 +139,9 @@ describe('default spec sources', () => {
   const okFetch = () =>
     jest.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(fixture) }) as unknown as Response);
 
-  it('are the three GitHub sources only: no cipp-api, no release asset', () => {
+  it('are the four GitHub sources only: no cipp-api, no release asset', () => {
     const names = defaultSpecFetchers(api() as never, jest.fn() as never).map((f) => f.name);
-    expect(names).toEqual(['github-tag-file', 'github-branch-matching-version', 'github-history-matching-version']);
+    expect(names).toEqual(['github-tag-file', 'github-branch-matching-version', 'github-history-matching-version', 'github-earlier-patch']);
     expect(names).not.toContain('cipp-api');
     expect(names).not.toContain('github-release-asset');
   });
