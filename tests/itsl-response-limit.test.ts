@@ -113,15 +113,15 @@ describe('CippService with a response over the limit', () => {
     const token = { access_token: 'x', expires_in: 3600 };
     let apiCalls = 0;
     global.fetch = jest.fn(async (url: string) => {
-      if (!String(url).startsWith('https://cipp.example.com')) return jsonResponse(token);
+      if (new URL(url).hostname !== 'cipp.example.com') return jsonResponse(token);
       apiCalls += 1;
       return apiCalls === 1 ? rejected.response : jsonResponse([{ id: 1 }]);
     }) as unknown as typeof fetch;
-    const oauth = new CippService(
+    const svc = new CippService(
       { cipp: { baseUrl: 'https://cipp.example.com', tenantId: 't', clientId: 'c', clientSecret: 's' } },
       logger as never
     );
-    await expect(oauth.callEndpoint('GET', 'ListUsers')).resolves.toEqual([{ id: 1 }]);
+    await expect(svc.callEndpoint('GET', 'ListUsers')).resolves.toEqual([{ id: 1 }]);
     expect(apiCalls).toBe(2);
     expect(rejected.seen).toEqual({ pulled: 0, cancelled: true });
   });
