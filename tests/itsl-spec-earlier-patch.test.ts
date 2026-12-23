@@ -1,7 +1,7 @@
 // IT Simply Ltd: spec source 4, the nearest earlier patch release when the running CIPP version is not published.
 
 import fixture from './fixtures/openapi-fixture.json';
-import { CATALOGUE_TTL_MS, CatalogueStore, defaultSpecFetchers, isEarlierPatch, searchEntries } from '../src/itsl/catalogue.js';
+import { CATALOGUE_TTL_MS, CatalogueStore, EARLIER_PATCH_TTL_MS, defaultSpecFetchers, isEarlierPatch, searchEntries } from '../src/itsl/catalogue.js';
 import { runMetaTool } from '../src/itsl/meta-tools.js';
 
 const REPO = 'KelvinTegelaar/CIPP-API';
@@ -113,11 +113,13 @@ describe('github-earlier-patch', () => {
     expect(t.logs.warn).toHaveBeenCalledWith('CIPP spec refresh failed; serving the last good catalogue', expect.anything());
   });
 
-  it('moves to the exact version once it is published', async () => {
+  it('looks for the exact version again after an hour, not six', async () => {
     const t = setup(LIVE);
-    await t.get();
+    const first = await t.get();
     t.state.routes = { ...LIVE, [spec('11.6.1')]: fixture };
-    t.state.now += CATALOGUE_TTL_MS + 1;
+    t.state.now += EARLIER_PATCH_TTL_MS - 1;
+    expect(await t.get()).toBe(first);
+    t.state.now += 2;
     const cat = await t.get();
     expect(cat).toMatchObject({ source: 'github-tag-file', version: '11.6.1' });
     expect(cat.runningVersion).toBeUndefined();
@@ -139,6 +141,6 @@ describe('github-earlier-patch', () => {
       fetchers: t.fetchers(),
     });
     expect(res.isError).toBeUndefined();
-    expect(JSON.parse(res.content[0].text).catalogueNote).toMatch(/CIPP is running 11\.6\.1.*This list is for 11\.6\.0/);
+    expect(JSON.parse(res.content[0].text).catalogueNote).toMatch(/CIPP is running 11\.6\.1.*could not be found.*This list is for 11\.6\.0/);
   });
 });

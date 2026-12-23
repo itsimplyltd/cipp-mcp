@@ -246,7 +246,7 @@ export function searchEntries(
 
 /** One line for callers when the catalogue is for an earlier patch release than the CIPP they are talking to. */
 export function earlierPatchNote(cat: Catalogue): string {
-  return `CIPP is running ${cat.runningVersion}, but its endpoint list is not published yet. This list is for ${cat.version}, so endpoints added or changed since then may be missing or out of date.`;
+  return `CIPP is running ${cat.runningVersion}, but the endpoint list for that version could not be found. This list is for ${cat.version}, so endpoints added or changed since then may be missing or out of date.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +287,8 @@ export interface CatalogueLogger {
 }
 
 export const CATALOGUE_TTL_MS = 6 * 60 * 60 * 1000;
+/** An earlier-patch catalogue is a stand-in, so the exact version is looked for again sooner. */
+export const EARLIER_PATCH_TTL_MS = 60 * 60 * 1000;
 const FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 
 /**
@@ -342,7 +344,8 @@ export class CatalogueStore {
 
   async get(fetchers: readonly SpecFetcher[], logger: CatalogueLogger): Promise<Catalogue> {
     const now = this.clock();
-    if (this.current && now - this.current.builtAt < this.ttlMs) return this.current;
+    const ttl = this.current?.runningVersion !== undefined ? Math.min(this.ttlMs, EARLIER_PATCH_TTL_MS) : this.ttlMs;
+    if (this.current && now - this.current.builtAt < ttl) return this.current;
     // Within the back-off after a failure, do not hit CIPP and GitHub (60 unauthenticated
     // calls/hour) again: serve the stale copy, or repeat the last error if there is none.
     if (this.lastError !== undefined && now - this.lastFailureAt < FAILURE_BACKOFF_MS) {
